@@ -1,3 +1,5 @@
+import { unstable_cache } from "next/cache";
+
 import type {
   ArtistResult,
   CopyrightLine,
@@ -7,16 +9,28 @@ import type {
 
 const SPOTIFY_API_BASE_URL = "https://api.spotify.com/v1";
 const SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token";
-const SPOTIFY_DETAIL_CONCURRENCY = 4;
+const SPOTIFY_DETAIL_CONCURRENCY = 2;
+const SPOTIFY_RATE_LIMIT_RETRIES = 1;
+const SPOTIFY_DEFAULT_RETRY_AFTER_SECONDS = 1;
+const SPOTIFY_MAX_AUTOMATIC_RETRY_AFTER_SECONDS = 5;
+const SPOTIFY_RESULT_CACHE_TTL_SECONDS = 6 * 60 * 60;
+const SPOTIFY_ALBUM_CACHE_TTL_SECONDS = 24 * 60 * 60;
+const SPOTIFY_REQUEST_SPACING_MS = 500;
 const SPOTIFY_ARTIST_ID_PATTERN = /^[A-Za-z0-9]{22}$/;
 
 let cachedAccessToken: { value: string; expiresAt: number } | null = null;
+let pendingAccessToken: Promise<string> | null = null;
+let spotifyRequestQueue: Promise<void> = Promise.resolve();
+let nextSpotifyRequestAt = 0;
+let spotifyRateLimitUntil = 0;
+const inFlightArtistRequests = new Map<string, Promise<ArtistResult>>();
 
 type SpotifyErrorCode =
   | "SPOTIFY_NOT_CONFIGURED"
   | "SPOTIFY_AUTH_FAILED"
   | "SPOTIFY_ARTIST_NOT_FOUND"
   | "SPOTIFY_RATE_LIMITED"
+  | "SPOTIFY_QUOTA_EXCEEDED"
   | "SPOTIFY_UPSTREAM_ERROR";
 
 export class SpotifyApiError extends Error {
@@ -24,6 +38,7 @@ export class SpotifyApiError extends Error {
     public readonly code: SpotifyErrorCode,
     message: string,
     public readonly status: number,
+    public readonly retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = "SpotifyApiError";
@@ -77,6 +92,14 @@ type SpotifyTokenResponse = {
   expires_in?: number;
 };
 
+type SpotifyErrorResponse = {
+  error?: {
+    message?: string;
+    reason?: string;
+    status?: number;
+  };
+};
+
 /**
  * Extracts an artist ID from standard and localized Spotify artist links.
  * Spotify URIs are accepted as a convenience for links copied from the desktop app.
@@ -126,11 +149,7 @@ function getSpotifyMarket(): string {
     : "VN";
 }
 
-async function getAccessToken(): Promise<string> {
-  if (cachedAccessToken && cachedAccessToken.expiresAt > Date.now()) {
-    return cachedAccessToken.value;
-  }
-
+async function requestAccessToken(): Promise<string> {
   const clientId = process.env.SPOTIFY_CLIENT_ID?.trim();
   const clientSecret = process.env.SPOTIFY_CLIENT_SECRET?.trim();
 
@@ -189,6 +208,27 @@ async function getAccessToken(): Promise<string> {
   return payload.access_token;
 }
 
+async function getAccessToken(): Promise<string> {
+  if (cachedAccessToken && cachedAccessToken.expiresAt > Date.now()) {
+    return cachedAccessToken.value;
+  }
+
+  if (pendingAccessToken) {
+    return pendingAccessToken;
+  }
+
+  const request = requestAccessToken();
+  pendingAccessToken = request;
+
+  try {
+    return await request;
+  } finally {
+    if (pendingAccessToken === request) {
+      pendingAccessToken = null;
+    }
+  }
+}
+
 async function readJson(response: Response): Promise<unknown> {
   try {
     return await response.json();
@@ -201,59 +241,187 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
+async function readSpotifyError(
+  response: Response,
+): Promise<SpotifyErrorResponse | null> {
+  try {
+    return (await response.json()) as SpotifyErrorResponse;
+  } catch {
+    return null;
+  }
+}
+
+function parseRetryAfterSeconds(headerValue: string | null): number | null {
+  const parsedValue = headerValue === null ? Number.NaN : Number(headerValue);
+
+  if (Number.isFinite(parsedValue) && parsedValue >= 0) {
+    return Math.min(86_400, Math.ceil(parsedValue));
+  }
+
+  const retryAt = headerValue === null ? Number.NaN : Date.parse(headerValue);
+
+  if (Number.isFinite(retryAt)) {
+    return Math.min(
+      86_400,
+      Math.max(0, Math.ceil((retryAt - Date.now()) / 1_000)),
+    );
+  }
+
+  return null;
+}
+
+function getRetryAfterSeconds(response: Response, attempt: number): number {
+  const explicitDelay = parseRetryAfterSeconds(
+    response.headers.get("Retry-After"),
+  );
+
+  if (explicitDelay !== null) {
+    return explicitDelay;
+  }
+
+  return Math.min(
+    SPOTIFY_MAX_AUTOMATIC_RETRY_AFTER_SECONDS,
+    SPOTIFY_DEFAULT_RETRY_AFTER_SECONDS * 2 ** attempt,
+  );
+}
+
+function wait(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function scheduleSpotifyRequest(
+  operation: () => Promise<Response>,
+): Promise<Response> {
+  const scheduledRequest = spotifyRequestQueue.then(async () => {
+    const waitUntil = Math.max(nextSpotifyRequestAt, spotifyRateLimitUntil);
+    const delay = Math.max(0, waitUntil - Date.now());
+
+    if (delay > 0) {
+      await wait(delay);
+    }
+
+    nextSpotifyRequestAt = Date.now() + SPOTIFY_REQUEST_SPACING_MS;
+    const response = await operation();
+
+    if (response.status === 429) {
+      const retryAfterSeconds =
+        parseRetryAfterSeconds(response.headers.get("Retry-After")) ??
+        SPOTIFY_DEFAULT_RETRY_AFTER_SECONDS;
+      spotifyRateLimitUntil = Math.max(
+        spotifyRateLimitUntil,
+        Date.now() + retryAfterSeconds * 1_000,
+      );
+    }
+
+    return response;
+  });
+
+  spotifyRequestQueue = scheduledRequest.then(
+    () => undefined,
+    () => undefined,
+  );
+
+  return scheduledRequest;
+}
+
 async function spotifyRequest<T>(
   path: string,
   accessToken: string,
   notFoundMessage?: string,
 ): Promise<T> {
-  let response: Response;
+  for (let attempt = 0; attempt <= SPOTIFY_RATE_LIMIT_RETRIES; attempt += 1) {
+    let response: Response;
 
-  try {
-    response = await fetch(`${SPOTIFY_API_BASE_URL}${path}`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-      cache: "no-store",
-    });
-  } catch {
-    throw new SpotifyApiError(
-      "SPOTIFY_UPSTREAM_ERROR",
-      "Không thể kết nối tới Spotify. Vui lòng thử lại sau.",
-      502,
-    );
+    try {
+      response = await scheduleSpotifyRequest(() =>
+        fetch(`${SPOTIFY_API_BASE_URL}${path}`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          cache: "no-store",
+        }),
+      );
+    } catch {
+      throw new SpotifyApiError(
+        "SPOTIFY_UPSTREAM_ERROR",
+        "Không thể kết nối tới Spotify. Vui lòng thử lại sau.",
+        502,
+      );
+    }
+
+    if (response.status === 404 && notFoundMessage) {
+      throw new SpotifyApiError(
+        "SPOTIFY_ARTIST_NOT_FOUND",
+        notFoundMessage,
+        404,
+      );
+    }
+
+    if (response.status === 429) {
+      const retryAfterSeconds = getRetryAfterSeconds(response, attempt);
+      const explicitRetryAfterSeconds = parseRetryAfterSeconds(
+        response.headers.get("Retry-After"),
+      );
+      const payload = await readSpotifyError(response);
+      const reason = payload?.error?.reason?.toUpperCase();
+
+      if (reason === "QUOTA_EXCEEDED") {
+        console.warn("[spotify] Development quota exceeded", {
+          endpoint: path.split("?")[0],
+        });
+        throw new SpotifyApiError(
+          "SPOTIFY_QUOTA_EXCEEDED",
+          explicitRetryAfterSeconds === null
+            ? "Hạn mức dữ liệu Spotify Development đã hết. Vui lòng thử lại sau khi quota được làm mới."
+            : `Hạn mức dữ liệu Spotify Development đã hết. Vui lòng thử lại sau ${explicitRetryAfterSeconds} giây.`,
+          429,
+          explicitRetryAfterSeconds ?? undefined,
+        );
+      }
+
+      const canRetry =
+        attempt < SPOTIFY_RATE_LIMIT_RETRIES &&
+        retryAfterSeconds <= SPOTIFY_MAX_AUTOMATIC_RETRY_AFTER_SECONDS;
+
+      if (canRetry) {
+        await wait(retryAfterSeconds * 1_000);
+        continue;
+      }
+
+      console.warn("[spotify] Request rate limited", {
+        endpoint: path.split("?")[0],
+        retryAfterSeconds,
+      });
+      throw new SpotifyApiError(
+        "SPOTIFY_RATE_LIMITED",
+        `Spotify đang nhận quá nhiều yêu cầu. Vui lòng thử lại sau ${retryAfterSeconds} giây.`,
+        429,
+        retryAfterSeconds,
+      );
+    }
+
+    if (!response.ok) {
+      throw new SpotifyApiError(
+        "SPOTIFY_UPSTREAM_ERROR",
+        "Spotify tạm thời không thể trả về dữ liệu phát hành.",
+        502,
+      );
+    }
+
+    return (await readJson(response)) as T;
   }
 
-  if (response.status === 404 && notFoundMessage) {
-    throw new SpotifyApiError(
-      "SPOTIFY_ARTIST_NOT_FOUND",
-      notFoundMessage,
-      404,
-    );
-  }
-
-  if (response.status === 429) {
-    throw new SpotifyApiError(
-      "SPOTIFY_RATE_LIMITED",
-      "Spotify đang giới hạn số lượt truy cập. Vui lòng chờ một chút rồi thử lại.",
-      429,
-    );
-  }
-
-  if (!response.ok) {
-    throw new SpotifyApiError(
-      "SPOTIFY_UPSTREAM_ERROR",
-      "Spotify tạm thời không thể trả về dữ liệu phát hành.",
-      502,
-    );
-  }
-
-  return (await readJson(response)) as T;
+  throw new SpotifyApiError(
+    "SPOTIFY_UPSTREAM_ERROR",
+    "Spotify tạm thời không thể trả về dữ liệu phát hành.",
+    502,
+  );
 }
 
-async function fetchAllAlbumIds(
+async function fetchAllAlbumIdsUncached(
   artistId: string,
-  accessToken: string,
+  market: string,
 ): Promise<string[]> {
+  const accessToken = await getAccessToken();
   const albumIds = new Set<string>();
-  const market = getSpotifyMarket();
   let offset = 0;
   let hasNextPage = true;
 
@@ -285,24 +453,56 @@ async function fetchAllAlbumIds(
   return [...albumIds];
 }
 
+const fetchCachedAlbumIds = unstable_cache(
+  fetchAllAlbumIdsUncached,
+  ["spotify-artist-album-ids-v1"],
+  { revalidate: SPOTIFY_RESULT_CACHE_TTL_SECONDS },
+);
+
+async function fetchArtistUncached(artistId: string): Promise<SpotifyArtist> {
+  const accessToken = await getAccessToken();
+  return spotifyRequest<SpotifyArtist>(
+    `/artists/${encodeURIComponent(artistId)}`,
+    accessToken,
+    "Không tìm thấy nghệ sĩ này trên Spotify.",
+  );
+}
+
+const fetchCachedArtist = unstable_cache(
+  fetchArtistUncached,
+  ["spotify-artist-detail-v1"],
+  { revalidate: SPOTIFY_RESULT_CACHE_TTL_SECONDS },
+);
+
+async function fetchAlbumUncached(
+  albumId: string,
+  market: string,
+): Promise<SpotifyAlbum> {
+  const accessToken = await getAccessToken();
+  return spotifyRequest<SpotifyAlbum>(
+    `/albums/${encodeURIComponent(albumId)}?market=${encodeURIComponent(market)}`,
+    accessToken,
+  );
+}
+
+const fetchCachedAlbum = unstable_cache(
+  fetchAlbumUncached,
+  ["spotify-album-detail-v1"],
+  { revalidate: SPOTIFY_ALBUM_CACHE_TTL_SECONDS },
+);
+
 async function fetchFullAlbums(
   albumIds: string[],
-  accessToken: string,
+  market: string,
 ): Promise<SpotifyAlbum[]> {
   const albums: SpotifyAlbum[] = [];
-  const market = getSpotifyMarket();
 
   // The batch Albums endpoint is unavailable in Spotify's current Development
   // Mode, so enrich each release with a deliberately small concurrency window.
   for (let index = 0; index < albumIds.length; index += SPOTIFY_DETAIL_CONCURRENCY) {
     const window = albumIds.slice(index, index + SPOTIFY_DETAIL_CONCURRENCY);
     const responses = await Promise.all(
-      window.map((albumId) =>
-        spotifyRequest<SpotifyAlbum>(
-          `/albums/${encodeURIComponent(albumId)}?market=${encodeURIComponent(market)}`,
-          accessToken,
-        ),
-      ),
+      window.map((albumId) => fetchCachedAlbum(albumId, market)),
     );
 
     albums.push(...responses.filter((album) => Boolean(album.id)));
@@ -397,27 +597,15 @@ function sortReleasesNewestFirst(releases: Release[]): Release[] {
   });
 }
 
-export async function fetchSpotifyArtistReleases(
+async function fetchSpotifyArtistReleasesUncached(
   artistId: string,
+  market: string,
 ): Promise<ArtistResult> {
-  if (!SPOTIFY_ARTIST_ID_PATTERN.test(artistId)) {
-    throw new SpotifyApiError(
-      "SPOTIFY_ARTIST_NOT_FOUND",
-      "Mã nghệ sĩ Spotify không hợp lệ.",
-      400,
-    );
-  }
-
-  const accessToken = await getAccessToken();
   const [artist, albumIds] = await Promise.all([
-    spotifyRequest<SpotifyArtist>(
-      `/artists/${encodeURIComponent(artistId)}`,
-      accessToken,
-      "Không tìm thấy nghệ sĩ này trên Spotify.",
-    ),
-    fetchAllAlbumIds(artistId, accessToken),
+    fetchCachedArtist(artistId),
+    fetchCachedAlbumIds(artistId, market),
   ]);
-  const fullAlbums = await fetchFullAlbums(albumIds, accessToken);
+  const fullAlbums = await fetchFullAlbums(albumIds, market);
   const uniqueAlbums = new Map<string, SpotifyAlbum>();
 
   for (const album of fullAlbums) {
@@ -442,4 +630,39 @@ export async function fetchSpotifyArtistReleases(
     source: "spotify",
     fetchedAt: new Date().toISOString(),
   };
+}
+
+const fetchCachedSpotifyArtistReleases = unstable_cache(
+  fetchSpotifyArtistReleasesUncached,
+  ["spotify-artist-releases-v2"],
+  { revalidate: SPOTIFY_RESULT_CACHE_TTL_SECONDS },
+);
+
+export async function fetchSpotifyArtistReleases(
+  artistId: string,
+): Promise<ArtistResult> {
+  if (!SPOTIFY_ARTIST_ID_PATTERN.test(artistId)) {
+    throw new SpotifyApiError(
+      "SPOTIFY_ARTIST_NOT_FOUND",
+      "Mã nghệ sĩ Spotify không hợp lệ.",
+      400,
+    );
+  }
+
+  const market = getSpotifyMarket();
+  const requestKey = `${market}:${artistId}`;
+  const existingRequest = inFlightArtistRequests.get(requestKey);
+
+  if (existingRequest) {
+    return existingRequest;
+  }
+
+  const request = fetchCachedSpotifyArtistReleases(artistId, market).finally(
+    () => {
+      inFlightArtistRequests.delete(requestKey);
+    },
+  );
+  inFlightArtistRequests.set(requestKey, request);
+
+  return request;
 }

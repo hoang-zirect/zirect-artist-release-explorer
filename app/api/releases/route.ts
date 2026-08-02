@@ -11,6 +11,7 @@ import type { ApiError, ReleasesApiResponse } from "@/lib/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 const requestSchema = z
   .object({
@@ -22,8 +23,24 @@ function errorResponse(
   code: string,
   message: string,
   status: number,
+  retryAfterSeconds?: number,
 ): NextResponse<ApiError> {
-  return NextResponse.json({ error: { code, message } }, { status });
+  const error: ApiError["error"] = {
+    code,
+    message,
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+  };
+
+  return NextResponse.json(
+    { error },
+    {
+      status,
+      headers:
+        retryAfterSeconds !== undefined
+          ? { "Retry-After": String(retryAfterSeconds) }
+          : undefined,
+    },
+  );
 }
 
 export async function GET() {
@@ -84,7 +101,12 @@ export async function POST(
     return NextResponse.json({ data: result });
   } catch (error) {
     if (error instanceof SpotifyApiError) {
-      return errorResponse(error.code, error.message, error.status);
+      return errorResponse(
+        error.code,
+        error.message,
+        error.status,
+        error.retryAfterSeconds,
+      );
     }
 
     return errorResponse(
