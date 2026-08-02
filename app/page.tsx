@@ -28,12 +28,23 @@ const TYPE_CODE: Record<ReleaseType, string> = {
 function formatShortDate(date: string, precision = "day") {
   if (!date) return "—";
   const normalized = precision === "year" ? `${date}-01-01` : precision === "month" ? `${date}-01` : date;
-  const parsed = new Date(`${normalized}T00:00:00`);
+  const parsed = new Date(`${normalized}T00:00:00Z`);
   if (Number.isNaN(parsed.getTime())) return date;
   return new Intl.DateTimeFormat("vi-VN", {
     day: precision === "day" ? "2-digit" : undefined,
     month: precision === "year" ? undefined : "short",
+    timeZone: "UTC",
     year: "numeric",
+  }).format(parsed);
+}
+
+function formatWeekday(date: string, precision = "day") {
+  if (!date || precision !== "day") return "";
+  const parsed = new Date(`${date}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) return "";
+  return new Intl.DateTimeFormat("vi-VN", {
+    weekday: "long",
+    timeZone: "UTC",
   }).format(parsed);
 }
 
@@ -48,6 +59,24 @@ function initials(name: string) {
     .map((word) => word[0])
     .join("")
     .toUpperCase();
+}
+
+function cleanCopyrightText(text: string, type: "C" | "P") {
+  return text.replace(type === "C" ? /^\s*(?:©|\(C\))\s*/i : /^\s*(?:℗|\(P\))\s*/i, "");
+}
+
+function formatExportDate(date: string, precision: Release["datePrecision"]) {
+  if (!date) return "";
+  const [year, month, day] = date.split("-");
+  if (precision === "day" && year && month && day) return `${day}/${month}/${year}`;
+  if (precision === "month" && year && month) return `${month}/${year}`;
+  return year || date;
+}
+
+function escapeCsvCell(value: string) {
+  const normalized = value.replace(/\r?\n/g, " ").trim();
+  const spreadsheetSafe = /^[=+\-@]/.test(normalized) ? `'${normalized}` : normalized;
+  return `"${spreadsheetSafe.replace(/"/g, '""')}"`;
 }
 
 function SearchIcon() {
@@ -71,6 +100,14 @@ function ArrowUpRightIcon() {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <path d="M7 17 17 7M8 7h9v9" />
+    </svg>
+  );
+}
+
+function DownloadIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 3v12M7.5 10.5 12 15l4.5-4.5M5 20h14" />
     </svg>
   );
 }
@@ -132,24 +169,24 @@ function ArtistAvatar({ result }: { result: ArtistResult }) {
 function CopyrightCell({ release }: { release: Release }) {
   const cLine = release.copyrights.find((line) => line.type === "C")?.text;
   const pLine = release.copyrights.find((line) => line.type === "P")?.text;
-  const cleanLine = (line: string | undefined, type: "C" | "P") =>
-    line?.replace(type === "C" ? /^\s*(?:©|\(C\))\s*/i : /^\s*(?:℗|\(P\))\s*/i, "");
 
   return (
     <div className="copyright-lines">
       <p title={cLine || "Nguồn không cung cấp thông tin ©"}>
         <span>©</span>
-        {cleanLine(cLine, "C") || "Không có dữ liệu"}
+        {(cLine && cleanCopyrightText(cLine, "C")) || "Không có dữ liệu"}
       </p>
       <p title={pLine || "Nguồn không cung cấp thông tin ℗"}>
         <span>℗</span>
-        {cleanLine(pLine, "P") || "Không có dữ liệu"}
+        {(pLine && cleanCopyrightText(pLine, "P")) || "Không có dữ liệu"}
       </p>
     </div>
   );
 }
 
 function ReleaseRow({ release, index }: { release: Release; index: number }) {
+  const weekday = formatWeekday(release.releaseDate, release.datePrecision);
+
   return (
     <article className="release-row" style={{ "--delay": `${Math.min(index, 8) * 45}ms` } as React.CSSProperties}>
       <div className="release-main">
@@ -170,7 +207,10 @@ function ReleaseRow({ release, index }: { release: Release; index: number }) {
         <small>{release.totalTracks} {release.totalTracks === 1 ? "track" : "tracks"}</small>
       </div>
       <div className="release-date">
-        <time dateTime={release.releaseDate}>{formatShortDate(release.releaseDate, release.datePrecision)}</time>
+        <time dateTime={release.releaseDate}>
+          {weekday && <span className="release-weekday">{weekday}</span>}
+          <span>{formatShortDate(release.releaseDate, release.datePrecision)}</span>
+        </time>
         <small>Ngày phát hành</small>
       </div>
       <CopyrightCell release={release} />
@@ -359,6 +399,48 @@ export default function Home() {
     ? `${releaseYear(result.releases[result.releases.length - 1].releaseDate)}—${releaseYear(result.releases[0].releaseDate)}`
     : "—";
 
+  const exportCsv = () => {
+    if (!result || filteredReleases.length === 0) return;
+
+    const headers = ["Album/EP/Track", "Tên bản phát hành", "Ngày phát hành", "Thứ", "C", "P"];
+    const rows = filteredReleases.map((release) => {
+      const rights = (type: "C" | "P") =>
+        release.copyrights
+          .filter((line) => line.type === type)
+          .map((line) => cleanCopyrightText(line.text, type))
+          .join(" | ");
+
+      return [
+        TYPE_LABEL[release.type],
+        release.name,
+        formatExportDate(release.releaseDate, release.datePrecision),
+        formatWeekday(release.releaseDate, release.datePrecision),
+        rights("C"),
+        rights("P"),
+      ];
+    });
+    const csv = [headers, ...rows]
+      .map((row) => row.map(escapeCsvCell).join(","))
+      .join("\r\n");
+    const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" });
+    const downloadUrl = URL.createObjectURL(blob);
+    const artistSlug = result.artist.name
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/đ/g, "d")
+      .replace(/Đ/g, "D")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || "artist";
+    const link = document.createElement("a");
+    link.href = downloadUrl;
+    link.download = `${artistSlug}-releases.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 0);
+  };
+
   return (
     <main>
       <header className="site-header">
@@ -383,9 +465,9 @@ export default function Home() {
           <span>Zirect label · release intelligence</span>
         </div>
         <div className="hero-copy-grid">
-          <h1>Khám phá toàn bộ nhạc từ một link artist</h1>
+          <h1>Every Release. One Artist Link.</h1>
           <div className="hero-description">
-            <p>Phân tích discography theo thời gian, loại release, label và quyền sở hữu — từ bản mới nhất đến catalog đầu tiên.</p>
+            <p>Analyze albums, EPs, and tracks by release date, label, and rights ownership.</p>
           </div>
         </div>
         <div className="hero-features" aria-label="Tính năng">
@@ -492,6 +574,17 @@ export default function Home() {
                   <option value="oldest">Cũ nhất</option>
                 </select>
               </label>
+              <button
+                type="button"
+                className="export-button"
+                onClick={exportCsv}
+                disabled={filteredReleases.length === 0}
+                aria-label={`Xuất ${filteredReleases.length} bản phát hành đang hiển thị sang CSV`}
+              >
+                <DownloadIcon />
+                <span>Export CSV</span>
+                <small>{filteredReleases.length}</small>
+              </button>
             </div>
           </div>
 
