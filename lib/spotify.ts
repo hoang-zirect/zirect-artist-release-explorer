@@ -9,7 +9,7 @@ import type {
 
 const SPOTIFY_API_BASE_URL = "https://api.spotify.com/v1";
 const SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token";
-const SPOTIFY_DETAIL_CONCURRENCY = 2;
+const SPOTIFY_DETAIL_CONCURRENCY = 1;
 const SPOTIFY_RATE_LIMIT_RETRIES = 1;
 const SPOTIFY_DEFAULT_RETRY_AFTER_SECONDS = 1;
 const SPOTIFY_MAX_AUTOMATIC_RETRY_AFTER_SECONDS = 5;
@@ -289,6 +289,20 @@ function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+function formatRetryDelay(seconds: number): string {
+  if (seconds >= 3_600) {
+    const hours = Math.floor(seconds / 3_600);
+    const minutes = Math.ceil((seconds % 3_600) / 60);
+    return minutes > 0 ? `${hours} giờ ${minutes} phút` : `${hours} giờ`;
+  }
+
+  if (seconds >= 60) {
+    return `${Math.ceil(seconds / 60)} phút`;
+  }
+
+  return `${Math.max(1, seconds)} giây`;
+}
+
 async function scheduleSpotifyRequest(
   operation: () => Promise<Response>,
 ): Promise<Response> {
@@ -304,13 +318,23 @@ async function scheduleSpotifyRequest(
     const response = await operation();
 
     if (response.status === 429) {
-      const retryAfterSeconds =
-        parseRetryAfterSeconds(response.headers.get("Retry-After")) ??
-        SPOTIFY_DEFAULT_RETRY_AFTER_SECONDS;
-      spotifyRateLimitUntil = Math.max(
-        spotifyRateLimitUntil,
-        Date.now() + retryAfterSeconds * 1_000,
-      );
+      const payload = await readSpotifyError(response.clone());
+      const reason = payload?.error?.reason?.toUpperCase();
+
+      if (reason !== "QUOTA_EXCEEDED") {
+        const retryAfterSeconds =
+          parseRetryAfterSeconds(response.headers.get("Retry-After")) ??
+          SPOTIFY_DEFAULT_RETRY_AFTER_SECONDS;
+
+        if (
+          retryAfterSeconds <= SPOTIFY_MAX_AUTOMATIC_RETRY_AFTER_SECONDS
+        ) {
+          spotifyRateLimitUntil = Math.max(
+            spotifyRateLimitUntil,
+            Date.now() + retryAfterSeconds * 1_000,
+          );
+        }
+      }
     }
 
     return response;
@@ -371,7 +395,7 @@ async function spotifyRequest<T>(
           "SPOTIFY_QUOTA_EXCEEDED",
           explicitRetryAfterSeconds === null
             ? "Hạn mức dữ liệu Spotify Development đã hết. Vui lòng thử lại sau khi quota được làm mới."
-            : `Hạn mức dữ liệu Spotify Development đã hết. Vui lòng thử lại sau ${explicitRetryAfterSeconds} giây.`,
+            : `Hạn mức dữ liệu Spotify Development đã hết. Vui lòng thử lại sau khoảng ${formatRetryDelay(explicitRetryAfterSeconds)}.`,
           429,
           explicitRetryAfterSeconds ?? undefined,
         );
@@ -392,7 +416,7 @@ async function spotifyRequest<T>(
       });
       throw new SpotifyApiError(
         "SPOTIFY_RATE_LIMITED",
-        `Spotify đang nhận quá nhiều yêu cầu. Vui lòng thử lại sau ${retryAfterSeconds} giây.`,
+        `Spotify đang nhận quá nhiều yêu cầu. Vui lòng thử lại sau khoảng ${formatRetryDelay(retryAfterSeconds)}.`,
         429,
         retryAfterSeconds,
       );
@@ -601,10 +625,8 @@ async function fetchSpotifyArtistReleasesUncached(
   artistId: string,
   market: string,
 ): Promise<ArtistResult> {
-  const [artist, albumIds] = await Promise.all([
-    fetchCachedArtist(artistId),
-    fetchCachedAlbumIds(artistId, market),
-  ]);
+  const artist = await fetchCachedArtist(artistId);
+  const albumIds = await fetchCachedAlbumIds(artistId, market);
   const fullAlbums = await fetchFullAlbums(albumIds, market);
   const uniqueAlbums = new Map<string, SpotifyAlbum>();
 

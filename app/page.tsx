@@ -1,7 +1,12 @@
 "use client";
 
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import type { ArtistResult, Release, ReleaseType } from "@/lib/types";
+import type {
+  ArtistResult,
+  Release,
+  ReleasesApiResponse,
+  ReleaseType,
+} from "@/lib/types";
 
 type Filter = "all" | ReleaseType;
 type SortOrder = "newest" | "oldest";
@@ -322,15 +327,36 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
       });
-      const payload = await response.json();
-      if (!response.ok || !payload.data) {
-        throw new Error(payload?.error?.message || "Không thể tải dữ liệu lúc này.");
+      const responseText = await response.text();
+      let payload: ReleasesApiResponse | null = null;
+
+      try {
+        payload = JSON.parse(responseText) as ReleasesApiResponse;
+      } catch {
+        // Vercel can return a plain-text platform error when a function is interrupted.
+      }
+
+      if (!response.ok || !payload || !("data" in payload)) {
+        const apiMessage = payload && "error" in payload
+          ? payload.error.message
+          : response.status === 504
+            ? "Máy chủ xử lý quá thời gian. Vui lòng thử lại sau."
+            : response.status >= 500
+              ? "Máy chủ tạm thời gặp lỗi. Vui lòng thử lại sau."
+              : "Không thể tải dữ liệu lúc này.";
+        throw new Error(apiMessage);
       }
       setResult(payload.data);
       setFilter("all");
       requestAnimationFrame(() => document.querySelector("#results")?.scrollIntoView({ behavior: "smooth", block: "start" }));
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Đã có lỗi xảy ra.");
+      setError(
+        caught instanceof TypeError
+          ? "Không thể kết nối tới máy chủ. Vui lòng kiểm tra mạng và thử lại."
+          : caught instanceof Error
+            ? caught.message
+            : "Đã có lỗi xảy ra.",
+      );
     } finally {
       setLoading(false);
     }
